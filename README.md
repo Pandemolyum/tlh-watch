@@ -94,10 +94,10 @@ stock" usually means a page (re)appears. Every cycle the watcher:
      pages are opened once and their real name is checked. Verdicts are
      cached for a day, so this costs a handful of requests, not a crawl;
    - or it is your pinned URL, or carries a product key seen before.
-3. **Reads per-size stock** from each matching page, every 30 s. Once found,
+3. **Reads per-size stock** from each matching page, every 5 min. Once found,
    a page stays tracked until the page itself shows the product is gone.
    Good news is acted on immediately; bad news (sold out, delisted, not your
-   size) only after 3 readings in a row agree, about 90 seconds. One flaky
+   size) only after 3 readings in a row agree, about 15 minutes. One flaky
    page load can't make the watcher forget what it has already sent you.
 
 URLs on this site are not fully trustworthy — some name a different product
@@ -105,8 +105,14 @@ than the page actually sells. So the page's own name is the judge: a page
 whose URL matches but whose name does not gets a single lower-priority
 "possible match" notification instead of the full alarm.
 
-Defaults: catalogue every **60 s**, product pages every **30 s**, plus a
-little jitter. Worst-case detection is about a minute.
+Defaults: catalogue every **30 min**, product pages every **5 min**, plus a
+little jitter. A new page is noticed within about half an hour, a size change
+on a known page within about 6 minutes. Polling every minute got the watcher
+blocked by the site's Cloudflare protection in December 2026.
+
+If the site answers 403 or 429, the watcher waits 10 minutes and doubles that
+on every further refusal, up to 6 hours. Catalogue sweeps and product pages
+back off separately, and the wait survives a restart.
 
 ## What the alerts look like
 
@@ -130,7 +136,7 @@ product page.
 **Possible match** — high priority, once. The URL matched but the page name
 did not; have a look.
 
-**Health** — a warning after 12 failed checks in a row, a note when it
+**Health** — a warning after 3 failed checks, a reminder every 12 hours, a note when it
 recovers, a warning if `watches.json` has a syntax error (the previous list
 stays active), and a quiet daily heartbeat listing every watch and its
 status. A watcher that dies silently looks exactly like "nothing in stock".
@@ -248,9 +254,11 @@ falls back to the default shown.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `catalog_seconds` | `60` | Time between full catalogue sweeps, which is how newly listed products are discovered. |
-| `product_seconds` | `30` | Time between re-reads of the product pages already matched to a watch, which is how size changes are caught. |
-| `jitter_seconds` | `15` | A random 0-to-this delay added to each wait so the checks aren't perfectly regular. |
+| `catalog_seconds` | `1800` | Time between full catalogue sweeps, which is how newly listed products are discovered. |
+| `product_seconds` | `300` | Time between re-reads of the product pages already matched to a watch, which is how size changes are caught. |
+| `jitter_seconds` | `60` | A random 0-to-this delay added to each wait so the checks aren't perfectly regular. |
+| `blocked_seconds` | `600` | Wait after the site refuses a request (403/429). Doubles on each further refusal. |
+| `blocked_max_seconds` | `21600` | Longest that wait can grow to. |
 
 The wait between checks is never shorter than 10 seconds, whatever you set.
 
@@ -274,7 +282,8 @@ watcher opens the page to read its real name.
 | `notify_other_sizes` | `true` | Send one normal-priority notification when a watched product is listed but not in the size or colour you asked for. |
 | `startup_test` | `true` | Send a "Watcher started" notification each time the service starts, listing what it is watching. |
 | `heartbeat_hours` | `24` | How often to send the quiet "still running" notification. `0` turns it off. |
-| `error_alert_after` | `12` | Number of failed checks in a row before you get a warning. A recovery notice follows once checks succeed again. |
+| `error_alert_after` | `3` | Number of failed checks, without a full recovery in between, before you get a warning. A recovery notice follows once checks succeed again. |
+| `error_reminder_hours` | `12` | How often to repeat that warning while the trouble lasts. `0` sends it only once. |
 
 ## Limits worth knowing
 

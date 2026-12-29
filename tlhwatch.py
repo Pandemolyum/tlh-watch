@@ -68,9 +68,13 @@ DEFAULT_CONFIG = {
     },
     "telegram": {"enabled": False, "bot_token": "", "chat_id": ""},
     "intervals": {
-        "catalog_seconds": 60,
-        "product_seconds": 30,
-        "jitter_seconds": 15,
+        "catalog_seconds": 1800,
+        "product_seconds": 300,
+        "jitter_seconds": 60,
+        # Wait after a 403/429, doubling on each further one up to the max.
+        # 95% of the blocks seen in December 2026 cleared within 7 minutes.
+        "blocked_seconds": 600,
+        "blocked_max_seconds": 21600,
     },
     "matching": {
         # How long a "this page is / is not that product" verdict is trusted.
@@ -87,7 +91,8 @@ DEFAULT_CONFIG = {
         "notify_other_sizes": True,
         "startup_test": True,
         "heartbeat_hours": 24,
-        "error_alert_after": 12,
+        "error_alert_after": 3,
+        "error_reminder_hours": 12,
     },
 }
 
@@ -250,6 +255,14 @@ def slug_has_key(slug: str, key: str) -> bool:
 # http
 # --------------------------------------------------------------------------
 
+class Blocked(RuntimeError):
+    """The site refused us (403/429). Retrying right away only makes it worse."""
+
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class Fetcher:
     """Small, polite HTTP client: gzip, retries, timeouts, shared TLS context."""
 
@@ -277,6 +290,10 @@ class Fetcher:
             except urllib.error.HTTPError as exc:
                 if exc.code == 404 and tolerate_404:
                     return 404, ""
+                if exc.code in (403, 429):
+                    wait = exc.headers.get("Retry-After") or ""
+                    raise Blocked("GET %s failed: %s" % (url, exc),
+                                  float(wait) if wait.isdecimal() else 0.0) from exc
                 last_err = exc
             except Exception as exc:                       # transient network issue
                 last_err = exc
@@ -300,8 +317,16 @@ def sweep_catalog(fetcher: Fetcher, workers: int = 4) -> list[str]:
     if not files:
         raise RuntimeError("sitemap index lists no product sitemaps")
 
+    failed = threading.Event()
+
     def pull(sitemap_url: str) -> list[str]:
-        _, body = fetcher.get(sitemap_url)
+        if failed.is_set():                 # the sweep is lost: stop asking
+            return []
+        try:
+            _, body = fetcher.get(sitemap_url)
+        except Exception:
+            failed.set()
+            raise
         return [u for u in LOC_RE.findall(body) if "/p/" in u]
 
     urls: set[str] = set()
@@ -691,6 +716,9 @@ class Watcher:
         self.pending_checks = 0
         self._slug_tokens: dict[str, list[str]] = {}
         self._pages: dict[str, dict | None] = {}
+        self.sweep_error: RuntimeError | None = None
+        self.page_block: Blocked | None = None    # set when a page is refused
+        self.skip_pages = False                   # True while pages are backing off
 
         state = load_json(STATE_PATH, {}) if persist else {}
         if state.get("version") != STATE_VERSION:
@@ -702,6 +730,8 @@ class Watcher:
         state.setdefault("error_alerted", False)
         state.setdefault("last_heartbeat", now())
         state.setdefault("catalog_size", 0)
+        state.setdefault("last_error_alert", 0)
+        state.setdefault("backoff", {})    # "sweep"/"pages" -> {"wait", "until"}
         self.state = state
 
     def save(self) -> None:
@@ -761,6 +791,14 @@ class Watcher:
             if meta is None or meta.get("fingerprint") != fingerprint:
                 self.state["meta"][watch["id"]] = {"fingerprint": fingerprint, "keys": []}
                 self.state["hits"][watch["id"]] = {}
+                self.targets.pop(watch["id"], None)
+            # Known pages can be polled before (or without) a catalogue sweep.
+            if watch["id"] not in self.targets:
+                known = {url: rec.get("reason", "slug")
+                         for url, rec in self.state["hits"].get(watch["id"], {}).items()}
+                if watch["url"]:
+                    known[watch["url"]] = "pinned"
+                self.targets[watch["id"]] = known
         self.targets = {wid: t for wid, t in self.targets.items() if wid in ids}
 
     def active(self) -> list[dict]:
@@ -770,8 +808,13 @@ class Watcher:
     def page(self, url: str) -> dict | None:
         """Fetch + parse a product page once per cycle. None = fetch failed."""
         if url not in self._pages:
+            if self.skip_pages or self.page_block:
+                return None
             try:
                 product = fetch_product(self.fetcher, url)
+            except Blocked as exc:
+                self.page_block = exc
+                product = None
             except RuntimeError as exc:
                 log("  ! %s" % exc)
                 product = None
@@ -1052,13 +1095,19 @@ class Watcher:
         self.state["consecutive_errors"] += 1
         count = self.state["consecutive_errors"]
         log("  ! check failed (#%d in a row): %s" % (count, exc))
-        if count >= self.cfg["alerts"]["error_alert_after"] and not self.state["error_alerted"]:
+        alerts = self.cfg["alerts"]
+        remind = alerts.get("error_reminder_hours", 0) * 3600
+        due = not self.state["error_alerted"] or (
+            remind and now() - self.state["last_error_alert"] >= remind)
+        if count >= alerts["error_alert_after"] and due:
             self.state["error_alerted"] = True
+            self.state["last_error_alert"] = now()
             self.notifier.send(
                 "Watcher is having trouble",
-                "%d checks in a row against thelasthunt.com have failed.\n"
+                "%d checks against thelasthunt.com have failed without a full "
+                "recovery.\nLatest: %s\n"
                 "It is still retrying, but treat silence as unreliable until "
-                "this clears." % count, priority=4, tags="warning")
+                "this clears." % (count, exc), priority=4, tags="warning")
         self.save()
 
     def note_success(self) -> None:
@@ -1069,6 +1118,21 @@ class Watcher:
                 priority=2, tags="white_check_mark")
         self.state["consecutive_errors"] = 0
         self.state["error_alerted"] = False
+
+    def blocked_until(self, what: str) -> float:
+        return self.state["backoff"].get(what, {}).get("until", 0.0)
+
+    def back_off(self, what: str, exc: Blocked) -> None:
+        """Leave the site alone for a while; longer each time it refuses again."""
+        intervals = self.cfg["intervals"]
+        last = self.state["backoff"].get(what, {}).get("wait", 0)
+        wait = min(last * 2 or intervals["blocked_seconds"],
+                   intervals["blocked_max_seconds"])
+        pause = max(wait, exc.retry_after) * random.uniform(1.0, 1.1)
+        self.state["backoff"][what] = {"wait": wait, "until": now() + pause}
+        log("  ! blocked by the site: next %s attempt in %.0f min" % (
+            "catalogue" if what == "sweep" else "product page", pause / 60))
+        self.note_error(exc)
 
     def watch_status(self, watch: dict) -> tuple[str, str]:
         """Best current status for a watch, with the sizes seen."""
@@ -1099,11 +1163,19 @@ class Watcher:
 
     # -- main loop --------------------------------------------------------
     def cycle(self, *, sweep: bool, unlimited: bool = False) -> None:
+        """A failed sweep lands in sweep_error, so known pages still get read."""
         self._pages = {}
+        self.sweep_error = self.page_block = None
         if sweep:
-            urls = sweep_catalog(self.fetcher)
-            self.state["catalog_size"] = len(urls)
-            self.discover(urls, unlimited=unlimited)
+            try:
+                urls = sweep_catalog(self.fetcher)
+            except RuntimeError as exc:
+                self.sweep_error = exc
+            else:
+                self.state["catalog_size"] = len(urls)
+                self.discover(urls, unlimited=unlimited)
+        if self.skip_pages:
+            return
         pairs = [(w, url, reason) for w in self.active()
                  for url, reason in self.targets.get(w["id"], {}).items()]
         self.prefetch([url for _, url, _ in pairs])
@@ -1144,29 +1216,58 @@ class Watcher:
                 priority=3, tags="satellite_antenna")
             log("startup notification delivered=%s" % ok)
 
-        next_sweep = 0.0
+        next_sweep = next_pages = 0.0
         while True:
             try:
                 if self.reload_watches():
-                    next_sweep = 0.0             # act on edits immediately
+                    next_sweep = 0.0             # act on edits (unless backing off)
                 if self.active():
-                    sweep = now() >= next_sweep
-                    self.cycle(sweep=sweep)
-                    if sweep:
-                        next_sweep = now() + intervals["catalog_seconds"]
-                        log("  " + self.sweep_report())
-                    self.note_success()
+                    sweep = now() >= max(next_sweep, self.blocked_until("sweep"))
+                    self.skip_pages = now() < self.blocked_until("pages")
+                    pages = not self.skip_pages and now() >= next_pages
+                    if sweep or pages:
+                        self.cycle(sweep=sweep)
+                        self.finish_cycle(sweep)
+                        if sweep:
+                            next_sweep = now() + (60 if self.sweep_error
+                                                  else intervals["catalog_seconds"])
+                        if not self.skip_pages:
+                            next_pages = now() + intervals["product_seconds"]
                 self.heartbeat()
                 self.save()
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 self.note_error(exc)
+                next_sweep = next_pages = now() + 60
 
-            tracking = any(self.targets.get(w["id"]) for w in self.active())
-            until_sweep = max(0.0, next_sweep - now())
-            base = min(intervals["product_seconds"], until_sweep) if tracking else until_sweep
-            self.nap(max(10.0, base + random.uniform(0, intervals.get("jitter_seconds", 10))))
+            due = max(next_sweep, self.blocked_until("sweep"))
+            if any(self.targets.get(w["id"]) for w in self.active()):
+                due = min(due, max(next_pages, self.blocked_until("pages")))
+            self.nap(max(10.0, due - now()
+                         + random.uniform(0, intervals.get("jitter_seconds", 10))))
+
+    def finish_cycle(self, sweep: bool) -> None:
+        """Turn the outcome of a cycle into back-offs, log lines and alerts."""
+        backoff = self.state["backoff"]
+        failed = False
+        if self.sweep_error:
+            failed = True
+            if isinstance(self.sweep_error, Blocked):
+                self.back_off("sweep", self.sweep_error)
+            else:
+                self.note_error(self.sweep_error)
+        elif sweep:
+            backoff.pop("sweep", None)
+            log("  " + self.sweep_report())
+        if self.page_block:
+            failed = True
+            self.back_off("pages", self.page_block)
+        elif any(p is not None for p in self._pages.values()):
+            backoff.pop("pages", None)
+        # "Recovered" means both kinds of check work again.
+        if not failed and not backoff:
+            self.note_success()
 
 
 # --------------------------------------------------------------------------
@@ -1352,6 +1453,11 @@ def cmd_once(args, cfg) -> int:
     watcher = Watcher(cfg)
     watcher.reload_watches()
     watcher.cycle(sweep=True, unlimited=True)
+    error = watcher.sweep_error or watcher.page_block
+    if error:
+        watcher.save()
+        print("error: %s" % error)
+        return 1
     watcher.note_success()
     watcher.save()
     log("  " + watcher.sweep_report())
